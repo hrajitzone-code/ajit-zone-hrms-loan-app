@@ -2,14 +2,18 @@ from flask import Blueprint, render_template, request, redirect, url_for, flash,
 from models import db, Loan, Employee, EMISchedule, EMIDeduction, EMIAdjustment, AuditLog
 from routes.auth import login_required, role_required, permission_required
 from utils.automation import run_daily_loan_automation
+from utils.blob_db import sync_from_blob, sync_to_blob
 from datetime import datetime, date
 
 emi_bp = Blueprint('emi', __name__)
+
+NOT_DEDUCTED_STATUSES = ['Not Deducted', 'Overdue', 'Due', 'Pending']
 
 @emi_bp.route('/emi/management')
 @login_required
 @permission_required('emi', 'view')
 def management():
+    sync_from_blob(force=request.args.get('refresh') == '1')
     status_filter = request.args.get('status', '').strip()
     month_filter = request.args.get('month', '').strip() # YYYY-MM
     search_q = request.args.get('q', '').strip()
@@ -25,7 +29,9 @@ def management():
         else:
             query = query.filter(EMISchedule.id == -1)
 
-    if status_filter:
+    if status_filter == 'Not Deducted':
+        query = query.filter(EMISchedule.status.in_(NOT_DEDUCTED_STATUSES))
+    elif status_filter:
         query = query.filter(EMISchedule.status == status_filter)
 
     if month_filter:
@@ -47,9 +53,11 @@ def management():
 @login_required
 @permission_required('emi', 'add')
 def record_deduction(schedule_id):
+    sync_from_blob(force=True)
     schedule_item = EMISchedule.query.get_or_404(schedule_id)
     loan = schedule_item.loan
 
+    deduction_status = request.form.get('deduction_status', 'Deducted').strip()
     amount_deducted = request.form.get('amount_deducted', 0.0, type=float)
     deduction_date_str = request.form.get('deduction_date', '').strip()
     payment_mode = request.form.get('payment_mode', 'Payroll Deduction').strip()
@@ -62,17 +70,28 @@ def record_deduction(schedule_id):
         flash("Deduction amount cannot be negative.", 'danger')
         return redirect(url_for('emi.management'))
 
-    schedule_item.actual_deduction = round(amount_deducted, 2)
-    schedule_item.actual_deduction_date = ded_date
-    schedule_item.remarks = remarks
-
-    # Status Determination
-    if amount_deducted >= schedule_item.scheduled_emi:
-        schedule_item.status = 'Deducted'
-    elif amount_deducted > 0:
-        schedule_item.status = 'Partial'
+    if deduction_status == 'Not Deducted':
+        amount_deducted = 0.0
+        schedule_item.actual_deduction = 0.0
+        schedule_item.actual_deduction_date = None
+        schedule_item.remarks = remarks or "Marked as Not Deducted"
+        schedule_item.status = 'Not Deducted'
+        record_status = 'Not Deducted'
     else:
-        schedule_item.status = 'Pending'
+        schedule_item.actual_deduction = round(amount_deducted, 2)
+        schedule_item.actual_deduction_date = ded_date
+        schedule_item.remarks = remarks
+
+        # Status Determination
+        if amount_deducted >= schedule_item.scheduled_emi:
+            schedule_item.status = 'Deducted'
+            record_status = 'Processed'
+        elif amount_deducted > 0:
+            schedule_item.status = 'Partial'
+            record_status = 'Partially Deducted'
+        else:
+            schedule_item.status = 'Not Deducted'
+            record_status = 'Not Deducted'
 
     deduction_record = EMIDeduction(
         loan_id=loan.id,
@@ -81,8 +100,9 @@ def record_deduction(schedule_id):
         amount_deducted=amount_deducted,
         payment_mode=payment_mode,
         transaction_ref=transaction_ref,
+        deduction_status=record_status,
         recorded_by_id=g.user.id,
-        remarks=remarks
+        remarks=schedule_item.remarks
     )
     db.session.add(deduction_record)
 
@@ -98,22 +118,27 @@ def record_deduction(schedule_id):
         action='UPDATE',
         module='EMI',
         record_id=f"{loan.loan_id}-EMI#{schedule_item.emi_no}",
-        new_value=f"Recorded deduction ₹{amount_deducted:,.2f} for EMI #{schedule_item.emi_no} (Status: {schedule_item.status})",
-        reason=remarks or "Monthly EMI Deduction"
+        new_value=f"Recorded {schedule_item.status} (₹{amount_deducted:,.2f}) for EMI #{schedule_item.emi_no}",
+        reason=schedule_item.remarks or "Monthly EMI Deduction"
     )
     db.session.add(audit)
     db.session.commit()
 
     # Trigger automation check (auto-closure if balance = 0)
     run_daily_loan_automation(system_user_id=g.user.id)
+    sync_to_blob()
 
-    flash(f"EMI Deduction of ₹{amount_deducted:,.2f} recorded for {loan.employee.name} (Status: {schedule_item.status})!", 'success')
+    if schedule_item.status == 'Not Deducted':
+        flash(f"EMI #{schedule_item.emi_no} for {loan.employee.name} marked as Not Deducted.", 'warning')
+    else:
+        flash(f"EMI Deduction of ₹{amount_deducted:,.2f} recorded for {loan.employee.name} (Status: {schedule_item.status})!", 'success')
     return redirect(url_for('emi.management'))
 
 @emi_bp.route('/emi/adjustments', methods=['GET', 'POST'])
 @login_required
 @permission_required('adjustments', 'view')
 def adjustments():
+    sync_from_blob(force=request.method == 'POST' or request.args.get('refresh') == '1')
     if request.method == 'POST':
         if not (g.user.is_superadmin() or g.user.has_permission('adjustments', 'add')):
             flash('Access Denied: You do not have permission to submit EMI adjustments.', 'danger')
@@ -124,6 +149,10 @@ def adjustments():
         adj_type = request.form.get('adjustment_type', '').strip()
         amount = request.form.get('amount', 0.0, type=float)
         reason = request.form.get('reason', '').strip()
+
+        if not loan_id_pk:
+            flash('Please select a loan with a Not Deducted EMI.', 'danger')
+            return redirect(url_for('emi.adjustments'))
 
         loan = Loan.query.get_or_404(loan_id_pk)
         
@@ -156,30 +185,50 @@ def adjustments():
         )
         db.session.add(audit)
         db.session.commit()
+        sync_to_blob()
 
         flash("EMI Adjustment request submitted and pending approval!", 'info')
         return redirect(url_for('emi.adjustments'))
 
+    run_daily_loan_automation(system_user_id=g.user.id if g.user else 1)
+
     adj_query = EMIAdjustment.query.join(Loan)
-    loans_query = Loan.query.filter_by(loan_status='Active')
+    missed_query = EMISchedule.query.join(Loan).join(Employee).filter(
+        Loan.loan_status == 'Active',
+        EMISchedule.status.in_(NOT_DEDUCTED_STATUSES)
+    )
 
     if not g.user.can_view_all('adjustments'):
         if g.user.employee_id:
             adj_query = adj_query.filter(Loan.employee_id == g.user.employee_id)
-            loans_query = loans_query.filter(Loan.employee_id == g.user.employee_id)
+            missed_query = missed_query.filter(Loan.employee_id == g.user.employee_id)
         else:
             adj_query = adj_query.filter(EMIAdjustment.id == -1)
-            loans_query = loans_query.filter(Loan.id == -1)
+            missed_query = missed_query.filter(EMISchedule.id == -1)
 
     adjustments_list = adj_query.order_by(EMIAdjustment.created_at.desc()).all()
-    active_loans = loans_query.all()
+    missed_schedules = missed_query.order_by(EMISchedule.due_date.asc()).all()
 
-    return render_template('emi/adjustments.html', adjustments=adjustments_list, loans=active_loans)
+    # Only loans that have at least one Not Deducted / Missed EMI appear in Missed EMI & Adjustments
+    seen_loan_ids = set()
+    not_deducted_loans = []
+    for sch in missed_schedules:
+        if sch.loan_id not in seen_loan_ids:
+            seen_loan_ids.add(sch.loan_id)
+            not_deducted_loans.append(sch.loan)
+
+    return render_template(
+        'emi/adjustments.html',
+        adjustments=adjustments_list,
+        loans=not_deducted_loans,
+        missed_schedules=missed_schedules
+    )
 
 @emi_bp.route('/emi/adjustments/<int:adj_id>/action', methods=['POST'])
 @login_required
 @permission_required('adjustments', 'approve')
 def approve_adjustment(adj_id):
+    sync_from_blob(force=True)
     adj = EMIAdjustment.query.get_or_404(adj_id)
     action = request.form.get('action', 'approve')
 
@@ -233,12 +282,14 @@ def approve_adjustment(adj_id):
         )
         db.session.add(audit)
         db.session.commit()
+        sync_to_blob()
 
         flash("Adjustment approved and EMI schedule updated!", 'success')
     else:
         adj.approval_status = 'Rejected'
         adj.approved_by_id = g.user.id
         db.session.commit()
+        sync_to_blob()
         flash("Adjustment request rejected.", 'info')
 
     return redirect(url_for('emi.adjustments'))

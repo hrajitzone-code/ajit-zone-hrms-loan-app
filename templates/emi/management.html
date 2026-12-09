@@ -16,36 +16,50 @@
 <!-- Status Tabs -->
 <ul class="nav nav-pills mb-4 gap-2">
     <li class="nav-item">
-        <a class="nav-link {% if not selected_status %}active{% endif %}" href="{{ url_for('emi.management') }}">All EMIs</a>
+        <a class="nav-link {% if not selected_status %}active{% endif %}" href="{{ url_for('emi.management', month=selected_month, q=search_q) }}">All EMIs</a>
     </li>
     <li class="nav-item">
-        <a class="nav-link {% if selected_status == 'Due' %}active{% endif %}" href="{{ url_for('emi.management', status='Due') }}">Due Today</a>
+        <a class="nav-link {% if selected_status == 'Not Deducted' %}active bg-danger text-white{% endif %}" href="{{ url_for('emi.management', status='Not Deducted', month=selected_month, q=search_q) }}">Not Deducted</a>
     </li>
     <li class="nav-item">
-        <a class="nav-link {% if selected_status == 'Partial' %}active{% endif %}" href="{{ url_for('emi.management', status='Partial') }}">Partial EMI</a>
+        <a class="nav-link {% if selected_status == 'Due' %}active{% endif %}" href="{{ url_for('emi.management', status='Due', month=selected_month, q=search_q) }}">Due Today</a>
     </li>
     <li class="nav-item">
-        <a class="nav-link {% if selected_status == 'Overdue' %}active{% endif %}" href="{{ url_for('emi.management', status='Overdue') }}">Overdue EMI</a>
+        <a class="nav-link {% if selected_status == 'Partial' %}active{% endif %}" href="{{ url_for('emi.management', status='Partial', month=selected_month, q=search_q) }}">Partial EMI</a>
     </li>
     <li class="nav-item">
-        <a class="nav-link {% if selected_status == 'Deducted' %}active{% endif %}" href="{{ url_for('emi.management', status='Deducted') }}">Deducted</a>
+        <a class="nav-link {% if selected_status == 'Overdue' %}active{% endif %}" href="{{ url_for('emi.management', status='Overdue', month=selected_month, q=search_q) }}">Overdue EMI</a>
+    </li>
+    <li class="nav-item">
+        <a class="nav-link {% if selected_status == 'Deducted' %}active{% endif %}" href="{{ url_for('emi.management', status='Deducted', month=selected_month, q=search_q) }}">Deducted</a>
     </li>
 </ul>
 
 <!-- Filter Form -->
 <div class="content-card mb-4 py-3">
     <form method="GET" action="{{ url_for('emi.management') }}" class="row g-3 align-items-center">
-        <input type="hidden" name="status" value="{{ selected_status }}">
-        <div class="col-md-5">
+        <div class="col-md-4">
             <div class="input-group">
                 <span class="input-group-text bg-light"><i class="fa-solid fa-magnifying-glass text-muted"></i></span>
                 <input type="text" name="q" class="form-control" placeholder="Search by Employee ID, Name, Loan ID..." value="{{ search_q }}">
             </div>
         </div>
-        <div class="col-md-4">
+        <div class="col-md-3">
+            <select name="status" class="form-select" onchange="this.form.submit()">
+                <option value="">All EMI Statuses</option>
+                <option value="Not Deducted" {% if selected_status == 'Not Deducted' %}selected{% endif %}>Not Deducted (Unpaid / Missed)</option>
+                <option value="Due" {% if selected_status == 'Due' %}selected{% endif %}>Due Today</option>
+                <option value="Partial" {% if selected_status == 'Partial' %}selected{% endif %}>Partial EMI</option>
+                <option value="Overdue" {% if selected_status == 'Overdue' %}selected{% endif %}>Overdue EMI</option>
+                <option value="Deducted" {% if selected_status == 'Deducted' %}selected{% endif %}>Deducted</option>
+                <option value="Upcoming" {% if selected_status == 'Upcoming' %}selected{% endif %}>Upcoming</option>
+                <option value="Adjusted" {% if selected_status == 'Adjusted' %}selected{% endif %}>Adjusted</option>
+            </select>
+        </div>
+        <div class="col-md-3">
             <input type="month" name="month" class="form-control" value="{{ selected_month }}" onchange="this.form.submit()">
         </div>
-        <div class="col-md-3 d-flex gap-2">
+        <div class="col-md-2 d-flex gap-2">
             <button type="submit" class="btn btn-primary w-100">Filter</button>
             <a href="{{ url_for('emi.management') }}" class="btn btn-light border">Reset</a>
         </div>
@@ -93,7 +107,7 @@
                         {% endif %}
                     </td>
                     <td>
-                        <span class="badge-status badge-{{ item.status | lower }}">{{ item.status }}</span>
+                        <span class="badge-status badge-{{ item.status | lower | replace(' ', '-') }}">{{ item.status }}</span>
                     </td>
                     <td>
                         {% if has_perm('emi', 'add') or has_perm('emi', 'edit') or is_superadmin() %}
@@ -123,10 +137,18 @@
                                         <label class="form-label font-weight-bold">Scheduled EMI Amount</label>
                                         <input type="text" class="form-control bg-light fw-bold" value="₹{{ item.scheduled_emi }}" readonly>
                                     </div>
+
+                                    <div class="mb-3">
+                                        <label class="form-label font-weight-bold">Deduction Status <span class="text-danger">*</span></label>
+                                        <select name="deduction_status" class="form-select" onchange="toggleLedgerDeductionAmount(this, {{ item.scheduled_emi }})">
+                                            <option value="Deducted" {% if item.status != 'Not Deducted' %}selected{% endif %}>Deducted (Full / Partial)</option>
+                                            <option value="Not Deducted" {% if item.status == 'Not Deducted' %}selected{% endif %}>Not Deducted</option>
+                                        </select>
+                                    </div>
                                     
                                     <div class="mb-3">
                                         <label class="form-label font-weight-bold">Actual Amount Deducted (₹) <span class="text-danger">*</span></label>
-                                        <input type="number" step="0.01" name="amount_deducted" class="form-control form-control-lg fw-bold text-success" value="{{ item.scheduled_emi }}" required>
+                                        <input type="number" step="0.01" name="amount_deducted" class="form-control form-control-lg fw-bold text-success amount-deducted-input" value="{{ 0 if item.status == 'Not Deducted' else item.scheduled_emi }}" {% if item.status == 'Not Deducted' %}readonly{% endif %} required>
                                     </div>
 
                                     <div class="mb-3">
@@ -165,4 +187,23 @@
         </table>
     </div>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+function toggleLedgerDeductionAmount(selectEl, scheduledEmi) {
+    const form = selectEl.closest('form');
+    const amountInput = form.querySelector('.amount-deducted-input');
+    if (!amountInput) return;
+    if (selectEl.value === 'Not Deducted') {
+        amountInput.value = '0';
+        amountInput.readOnly = true;
+    } else {
+        amountInput.readOnly = false;
+        if (parseFloat(amountInput.value) === 0) {
+            amountInput.value = scheduledEmi;
+        }
+    }
+}
+</script>
 {% endblock %}

@@ -165,9 +165,14 @@ body {
     color: #c2410c;
 }
 
-.badge-overdue, .badge-rejected {
+.badge-overdue, .badge-rejected, .badge-not-deducted {
     background-color: #fee2e2;
     color: #b91c1c;
+}
+
+.badge-adjusted {
+    background-color: #e0e7ff;
+    color: #4338ca;
 }
 
 /* Tables */
