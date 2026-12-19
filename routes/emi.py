@@ -51,24 +51,54 @@ def management():
 
 @emi_bp.route('/emi/deduct/<int:schedule_id>', methods=['POST'])
 @login_required
-@permission_required('emi', 'add')
 def record_deduction(schedule_id):
+    if not (g.user.is_superadmin() or g.user.has_permission('emi', 'add') or g.user.has_permission('emi', 'edit')):
+        flash('Access Denied: You do not have permission to record or edit EMI entries.', 'danger')
+        return redirect(url_for('emi.management'))
+
     sync_from_blob(force=True)
     schedule_item = EMISchedule.query.get_or_404(schedule_id)
     loan = schedule_item.loan
 
     deduction_status = request.form.get('deduction_status', 'Deducted').strip()
+    scheduled_emi_input = request.form.get('scheduled_emi', type=float)
+    due_date_str = request.form.get('due_date', '').strip()
     amount_deducted = request.form.get('amount_deducted', 0.0, type=float)
     deduction_date_str = request.form.get('deduction_date', '').strip()
     payment_mode = request.form.get('payment_mode', 'Payroll Deduction').strip()
     transaction_ref = request.form.get('transaction_ref', '').strip()
     remarks = request.form.get('remarks', '').strip()
 
+    filter_status = request.form.get('filter_status', '').strip()
+    filter_month = request.form.get('filter_month', '').strip()
+    filter_q = request.form.get('filter_q', '').strip()
+    return_to = request.form.get('return_to', '').strip()
+
+    def _redirect_back():
+        if return_to == 'loan_view':
+            return redirect(url_for('loan.view_loan', loan_id=loan.id))
+        return redirect(url_for('emi.management', status=filter_status or None, month=filter_month or None, q=filter_q or None))
+
     ded_date = datetime.strptime(deduction_date_str, '%Y-%m-%d').date() if deduction_date_str else date.today()
+
+    if scheduled_emi_input is not None:
+        if scheduled_emi_input <= 0:
+            flash("Scheduled EMI amount must be greater than 0.", 'danger')
+            return _redirect_back()
+        schedule_item.scheduled_emi = round(scheduled_emi_input, 2)
+
+    if due_date_str:
+        try:
+            schedule_item.due_date = datetime.strptime(due_date_str, '%Y-%m-%d').date()
+        except ValueError:
+            flash("Invalid due date format.", 'danger')
+            return _redirect_back()
 
     if amount_deducted < 0:
         flash("Deduction amount cannot be negative.", 'danger')
-        return redirect(url_for('emi.management'))
+        return _redirect_back()
+
+    old_summary = f"{schedule_item.status} (₹{schedule_item.actual_deduction:,.2f})"
 
     if deduction_status == 'Not Deducted':
         amount_deducted = 0.0
@@ -106,10 +136,20 @@ def record_deduction(schedule_id):
     )
     db.session.add(deduction_record)
 
-    # Recalculate Loan Totals
-    total_recovered = sum(s.actual_deduction for s in loan.schedules)
-    loan.total_recovered = round(total_recovered, 2)
-    loan.outstanding_balance = max(0.0, round(loan.loan_amount - total_recovered, 2))
+    # Recalculate Loan Totals and Running Schedule Balances
+    ordered_schedules = sorted(loan.schedules, key=lambda s: s.emi_no)
+    running_recovered = 0.0
+    for sch in ordered_schedules:
+        running_recovered += (sch.actual_deduction or 0.0)
+        sch.outstanding_after = max(0.0, round(loan.loan_amount - running_recovered, 2))
+
+    loan.total_recovered = round(running_recovered, 2)
+    loan.outstanding_balance = max(0.0, round(loan.loan_amount - running_recovered, 2))
+
+    # Re-open loan if an already-deducted entry was edited downward / to Not Deducted
+    if loan.outstanding_balance > 0 and loan.loan_status == 'Closed':
+        loan.loan_status = 'Active'
+        loan.workflow_status = 'EMI_Deducted'
 
     audit = AuditLog(
         user_id=g.user.id,
@@ -118,8 +158,9 @@ def record_deduction(schedule_id):
         action='UPDATE',
         module='EMI',
         record_id=f"{loan.loan_id}-EMI#{schedule_item.emi_no}",
-        new_value=f"Recorded {schedule_item.status} (₹{amount_deducted:,.2f}) for EMI #{schedule_item.emi_no}",
-        reason=schedule_item.remarks or "Monthly EMI Deduction"
+        old_value=old_summary,
+        new_value=f"Updated to {schedule_item.status} (₹{amount_deducted:,.2f}) for EMI #{schedule_item.emi_no}",
+        reason=schedule_item.remarks or "Monthly EMI Ledger Update"
     )
     db.session.add(audit)
     db.session.commit()
@@ -129,10 +170,10 @@ def record_deduction(schedule_id):
     sync_to_blob()
 
     if schedule_item.status == 'Not Deducted':
-        flash(f"EMI #{schedule_item.emi_no} for {loan.employee.name} marked as Not Deducted.", 'warning')
+        flash(f"EMI #{schedule_item.emi_no} for {loan.employee.name} updated to Not Deducted.", 'warning')
     else:
-        flash(f"EMI Deduction of ₹{amount_deducted:,.2f} recorded for {loan.employee.name} (Status: {schedule_item.status})!", 'success')
-    return redirect(url_for('emi.management'))
+        flash(f"EMI #{schedule_item.emi_no} updated for {loan.employee.name}: ₹{amount_deducted:,.2f} ({schedule_item.status})!", 'success')
+    return _redirect_back()
 
 @emi_bp.route('/emi/adjustments', methods=['GET', 'POST'])
 @login_required

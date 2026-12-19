@@ -111,8 +111,8 @@
                     </td>
                     <td>
                         {% if has_perm('emi', 'add') or has_perm('emi', 'edit') or is_superadmin() %}
-                        <button type="button" class="btn btn-sm btn-brand" data-bs-toggle="modal" data-bs-target="#ledgerDeductModal{{ item.id }}">
-                            <i class="fa-solid fa-pencil me-1"></i> Record
+                        <button type="button" class="btn btn-sm {% if item.status in ['Deducted', 'Partial', 'Not Deducted', 'Adjusted'] %}btn-outline-primary{% else %}btn-brand{% endif %}" data-bs-toggle="modal" data-bs-target="#ledgerDeductModal{{ item.id }}">
+                            <i class="fa-solid fa-pencil me-1"></i> {% if item.status in ['Deducted', 'Partial', 'Not Deducted', 'Adjusted'] %}Edit{% else %}Record / Edit{% endif %}
                         </button>
                         {% else %}
                         <span class="text-muted small">View Only</span>
@@ -120,27 +120,36 @@
                     </td>
                 </tr>
 
-                <!-- Deduction Modal -->
+                <!-- Deduction / Edit Modal -->
                 <div class="modal fade" id="ledgerDeductModal{{ item.id }}" tabindex="-1">
                     <div class="modal-dialog">
                         <div class="modal-content">
                             <form method="POST" action="{{ url_for('emi.record_deduction', schedule_id=item.id) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+                                <input type="hidden" name="filter_status" value="{{ selected_status }}"/>
+                                <input type="hidden" name="filter_month" value="{{ selected_month }}"/>
+                                <input type="hidden" name="filter_q" value="{{ search_q }}"/>
                                 <div class="modal-header">
-                                    <h5 class="modal-title fw-bold">Record Deduction (EMI #{{ item.emi_no }})</h5>
+                                    <h5 class="modal-title fw-bold">Edit EMI Ledger Entry (EMI #{{ item.emi_no }})</h5>
                                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                                 </div>
                                 <div class="modal-body">
                                     <p class="small text-muted mb-3">Employee: <strong>{{ item.loan.employee.name }}</strong> ({{ item.loan.employee.emp_id }}) | Loan: <strong>{{ item.loan.loan_id }}</strong></p>
                                     
-                                    <div class="mb-3">
-                                        <label class="form-label font-weight-bold">Scheduled EMI Amount</label>
-                                        <input type="text" class="form-control bg-light fw-bold" value="₹{{ item.scheduled_emi }}" readonly>
+                                    <div class="row g-2 mb-3">
+                                        <div class="col-6">
+                                            <label class="form-label font-weight-bold">Scheduled EMI (₹) <span class="text-danger">*</span></label>
+                                            <input type="number" step="0.01" min="0.01" name="scheduled_emi" class="form-control fw-bold scheduled-emi-input" value="{{ item.scheduled_emi }}" required>
+                                        </div>
+                                        <div class="col-6">
+                                            <label class="form-label font-weight-bold">Due Date <span class="text-danger">*</span></label>
+                                            <input type="date" name="due_date" class="form-control" value="{{ item.due_date }}" required>
+                                        </div>
                                     </div>
 
                                     <div class="mb-3">
                                         <label class="form-label font-weight-bold">Deduction Status <span class="text-danger">*</span></label>
-                                        <select name="deduction_status" class="form-select" onchange="toggleLedgerDeductionAmount(this, {{ item.scheduled_emi }})">
+                                        <select name="deduction_status" class="form-select" onchange="toggleLedgerDeductionAmount(this)">
                                             <option value="Deducted" {% if item.status != 'Not Deducted' %}selected{% endif %}>Deducted (Full / Partial)</option>
                                             <option value="Not Deducted" {% if item.status == 'Not Deducted' %}selected{% endif %}>Not Deducted</option>
                                         </select>
@@ -148,12 +157,13 @@
                                     
                                     <div class="mb-3">
                                         <label class="form-label font-weight-bold">Actual Amount Deducted (₹) <span class="text-danger">*</span></label>
-                                        <input type="number" step="0.01" name="amount_deducted" class="form-control form-control-lg fw-bold text-success amount-deducted-input" value="{{ 0 if item.status == 'Not Deducted' else item.scheduled_emi }}" {% if item.status == 'Not Deducted' %}readonly{% endif %} required>
+                                        <input type="number" step="0.01" min="0" name="amount_deducted" class="form-control form-control-lg fw-bold text-success amount-deducted-input" value="{{ 0 if item.status == 'Not Deducted' else (item.actual_deduction if item.status in ['Deducted', 'Partial'] or item.actual_deduction > 0 else item.scheduled_emi) }}" {% if item.status == 'Not Deducted' %}readonly{% endif %} required>
+                                        <small class="text-muted">Edit amount freely: full = Deducted, partial = Partial, 0 = Not Deducted.</small>
                                     </div>
 
                                     <div class="mb-3">
                                         <label class="form-label">Deduction Date</label>
-                                        <input type="date" name="deduction_date" class="form-control" value="{{ item.due_date }}" required>
+                                        <input type="date" name="deduction_date" class="form-control" value="{{ item.actual_deduction_date or item.due_date }}" required>
                                     </div>
 
                                     <div class="mb-3">
@@ -168,12 +178,12 @@
 
                                     <div class="mb-3">
                                         <label class="form-label">Remarks</label>
-                                        <input type="text" name="remarks" class="form-control" placeholder="Optional notes">
+                                        <input type="text" name="remarks" class="form-control" value="{{ item.remarks or '' }}" placeholder="Optional notes">
                                     </div>
                                 </div>
                                 <div class="modal-footer">
                                     <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
-                                    <button type="submit" class="btn btn-success">Save Deduction</button>
+                                    <button type="submit" class="btn btn-success">Save Changes</button>
                                 </div>
                             </form>
                         </div>
@@ -191,17 +201,18 @@
 
 {% block extra_js %}
 <script>
-function toggleLedgerDeductionAmount(selectEl, scheduledEmi) {
+function toggleLedgerDeductionAmount(selectEl) {
     const form = selectEl.closest('form');
     const amountInput = form.querySelector('.amount-deducted-input');
+    const scheduledInput = form.querySelector('.scheduled-emi-input');
     if (!amountInput) return;
     if (selectEl.value === 'Not Deducted') {
         amountInput.value = '0';
         amountInput.readOnly = true;
     } else {
         amountInput.readOnly = false;
-        if (parseFloat(amountInput.value) === 0) {
-            amountInput.value = scheduledEmi;
+        if (parseFloat(amountInput.value) === 0 && scheduledInput) {
+            amountInput.value = scheduledInput.value;
         }
     }
 }
